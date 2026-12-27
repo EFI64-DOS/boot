@@ -1,0 +1,292 @@
+#include <efi/efi.h>
+#include "bootinfo.h"
+#include "pe_loader.h"
+
+#include "blcfg.h"
+
+static EFI_SYSTEM_TABLE *console;
+static BootInfo bootInfo;
+
+static void menuClear(void) {
+    console->ConOut->ClearScreen(console->ConOut);
+}
+
+static void menuPrint(const char *s) {
+    CHAR16 text[128];
+    unsigned n = 0;
+    while (*s && n < 127) text[n++] = *s++;
+    text[n] = 0;
+    console->ConOut->OutputString(console->ConOut, text);
+}
+
+static int menuKey(void) {
+    EFI_INPUT_KEY key;
+    UINTN index;
+    EFI_SIMPLE_TEXT_IN_PROTOCOL *in = console->ConIn;
+    for (;;) {
+        console->BootServices->WaitForEvent(1, &in->WaitForKey, &index);
+        if (EFI_ERROR(in->ReadKeyStroke(in, &key))) continue;
+        if (key.ScanCode == SCAN_UP) return MENU_UP;
+        if (key.ScanCode == SCAN_DOWN) return MENU_DOWN;
+        if (key.UnicodeChar <= 127) return key.UnicodeChar;
+    }
+}
+
+static BOOLEAN CompareGuid(const EFI_GUID *a, const EFI_GUID *b) {
+    const UINT64 *pa = (const UINT64 *)a;
+    const UINT64 *pb = (const UINT64 *)b;
+    return (pa[0] == pb[0]) && (pa[1] == pb[1]);
+}
+
+static VOID *FindAcpiRsdp(EFI_SYSTEM_TABLE *SystemTable) {
+    EFI_GUID acpi20Guid = ACPI_20_TABLE_GUID;
+    EFI_GUID acpi10Guid = ACPI_TABLE_GUID;
+    VOID *rsdp10 = NULL;
+
+    for (UINTN i = 0; i < SystemTable->NumberOfTableEntries; i++) {
+        EFI_CONFIGURATION_TABLE *cfg = &SystemTable->ConfigurationTable[i];
+        if (CompareGuid(&cfg->VendorGuid, &acpi20Guid)) {
+            return cfg->VendorTable; // Prefer ACPI 2.0+ XSDT
+        }
+        if (CompareGuid(&cfg->VendorGuid, &acpi10Guid)) {
+            rsdp10 = cfg->VendorTable;
+        }
+    }
+    return rsdp10;
+}
+
+static EFI_STATUS ReadKernelFromEsp(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
+                                    VOID **buffer, UINTN *size) {
+    EFI_BOOT_SERVICES *bs = st->BootServices;
+    EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_GUID fsGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+    EFI_LOADED_IMAGE_PROTOCOL *loaded;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs;
+    EFI_FILE_PROTOCOL *root, *file = NULL;
+    EFI_STATUS status = bs->HandleProtocol(image, &loadedGuid, (VOID **)&loaded);
+    if (EFI_ERROR(status)) return status;
+    EFI_GUID pathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+    EFI_DEVICE_PATH_PROTOCOL *node;
+    if (!EFI_ERROR(bs->HandleProtocol(loaded->DeviceHandle, &pathGuid, (VOID **)&node))) {
+        while (!IsDevicePathEnd(node) && DevicePathNodeLength(node) >= sizeof(*node)) {
+            if (DevicePathType(node) == MEDIA_DEVICE_PATH && node->SubType == MEDIA_CDROM_DP) {
+                bootInfo.BootDrivePartitionLba = BOOT_FROM_CDROM;
+                break;
+            }
+            node = NextDevicePathNode(node);
+        }
+    }
+    status = bs->HandleProtocol(loaded->DeviceHandle, &fsGuid, (VOID **)&fs);
+    if (EFI_ERROR(status)) return status;
+    status = fs->OpenVolume(fs, &root);
+    if (EFI_ERROR(status)) return status;
+
+    static char config[CONFIG_LIMIT+1];
+    static BootMenu menu;
+    const char *path = DEFAULT_KERNEL;
+    CHAR16 name[PATH_CAP];
+    status = root->Open(root, &file, L"\\blcfg.plist", EFI_FILE_MODE_READ, 0);
+    if (!EFI_ERROR(status)) {
+        UINTN bytes = sizeof config;
+        status = file->Read(file, &bytes, config);
+        file->Close(file);
+        if (EFI_ERROR(status)) goto done;
+        if (bytes <= CONFIG_LIMIT) config[bytes] = 0;
+        if (bytes > CONFIG_LIMIT || !parseConfig(config, bytes, &menu)) {
+            st->ConOut->OutputString(st->ConOut, L"Invalid /blcfg.plist\r\n");
+            status = EFI_INVALID_PARAMETER;
+            goto done;
+        }
+        console = st;
+        bs->SetWatchdogTimer(0, 0, 0, NULL);
+        path = selectKernel(&menu, &bootInfo.Startup);
+    } else if (status != EFI_NOT_FOUND) goto done;
+    for (unsigned i = 0; ; ++i) {
+        name[i] = path[i] == '/' ? '\\' : path[i];
+        if (!path[i]) break;
+    }
+    st->ConOut->OutputString(st->ConOut, L"Loading ");
+    st->ConOut->OutputString(st->ConOut, name);
+    st->ConOut->OutputString(st->ConOut, L"\r\n");
+    status = root->Open(root, &file, name, EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR(status)) goto done;
+    UINT64 length;
+    status = file->SetPosition(file, ~0ULL);
+    if (!EFI_ERROR(status)) status = file->GetPosition(file, &length);
+    if (!EFI_ERROR(status)) status = file->SetPosition(file, 0);
+    if (!EFI_ERROR(status) && (!length || length > KERNEL_LIMIT)) status = EFI_LOAD_ERROR;
+    if (!EFI_ERROR(status)) status = bs->AllocatePool(EfiLoaderData, length, buffer);
+    if (!EFI_ERROR(status)) {
+        *size = length;
+        status = file->Read(file, size, *buffer);
+        if (!EFI_ERROR(status) && *size != length) status = EFI_LOAD_ERROR;
+        if (EFI_ERROR(status)) bs->FreePool(*buffer);
+    }
+    file->Close(file);
+done:
+    root->Close(root);
+    return status;
+}
+
+static void SetPreferredGopResolution(
+    EFI_BOOT_SERVICES *BS,
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
+    UINT32 maxWidth,
+    UINT32 maxHeight
+) {
+    if (!gop || !gop->Mode) return;
+
+    UINT32 bestMode   = gop->Mode->Mode;
+    UINT64 bestPixels = 0;
+
+    for (UINT32 mode = 0; mode < gop->Mode->MaxMode; mode++) {
+        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
+        UINTN sizeOfInfo = 0;
+
+        if (EFI_ERROR(gop->QueryMode(gop, mode, &sizeOfInfo, &info)) || !info) {
+            continue;
+        }
+
+        BOOLEAN is32BitLinear =
+            (info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) ||
+            (info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor);
+
+        if (is32BitLinear &&
+            info->HorizontalResolution <= maxWidth &&
+            info->VerticalResolution <= maxHeight) {
+            UINT64 pixels = (UINT64)info->HorizontalResolution * (UINT64)info->VerticalResolution;
+            if (pixels > bestPixels) {
+                bestPixels = pixels;
+                bestMode   = mode;
+            }
+            }
+
+        BS->FreePool(info);
+    }
+
+    if (bestMode != gop->Mode->Mode) {
+        gop->SetMode(gop, bestMode);
+    }
+}
+
+
+EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
+    EFI_BOOT_SERVICES *BS = SystemTable->BootServices;
+    EFI_STATUS status;
+
+    SystemTable->ConOut->ClearScreen(SystemTable->ConOut);
+    SystemTable->ConOut->OutputString(SystemTable->ConOut, L"EFI64-DOS Bootloader\r\n");
+
+    // 1. Read KERNEL.EXE from ESP
+    VOID *kernelFileBuf = NULL;
+    UINTN kernelFileSize = 0;
+    status = ReadKernelFromEsp(ImageHandle, SystemTable, &kernelFileBuf, &kernelFileSize);
+    if (EFI_ERROR(status)) {
+        SystemTable->ConOut->OutputString(SystemTable->ConOut, L"ERROR: Failed to read boot configuration or kernel\r\n");
+        while (1) __asm__ __volatile__("hlt");
+    }
+
+    // 2. Map PE32+ sections & apply .reloc
+    UINT64 kernelBase = 0;
+    UINT64 kernelSize = 0;
+    KernelEntryFn KernelEntry = NULL;
+    status = LoadPeKernel(BS, kernelFileBuf, kernelFileSize, &kernelBase, &kernelSize, &KernelEntry);
+    BS->FreePool(kernelFileBuf);
+    if (EFI_ERROR(status)) {
+        SystemTable->ConOut->OutputString(SystemTable->ConOut, L"ERROR: Invalid PE32+ kernel\r\n");
+        while (1) __asm__ __volatile__("hlt");
+    }
+
+    // 3. Populate BootInfo (GOP Framebuffer + ACPI RSDP)
+
+    bootInfo.Magic                 = BOOTINFO_MAGIC;
+    bootInfo.KernelBase            = kernelBase;
+    bootInfo.KernelSize            = kernelSize;
+    bootInfo.RuntimeServices       = SystemTable->RuntimeServices;
+    bootInfo.AcpiRsdp              = FindAcpiRsdp(SystemTable);
+
+
+    EFI_GUID gopGuid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
+    status = BS->LocateProtocol(&gopGuid, NULL, (VOID **)&gop);
+    if (!EFI_ERROR(status) && gop && gop->Mode) {
+        SetPreferredGopResolution(SystemTable->BootServices, gop, 1280, 800);
+
+        if (gop->Mode->Info) {
+            bootInfo.Framebuffer.BaseAddress       = (UINT64)gop->Mode->FrameBufferBase;
+            bootInfo.Framebuffer.BufferSize        = (UINT64)gop->Mode->FrameBufferSize;
+            bootInfo.Framebuffer.Width             = gop->Mode->Info->HorizontalResolution;
+            bootInfo.Framebuffer.Height            = gop->Mode->Info->VerticalResolution;
+            bootInfo.Framebuffer.PixelsPerScanLine = gop->Mode->Info->PixelsPerScanLine;
+            bootInfo.Framebuffer.PixelFormat       = (UINT32)gop->Mode->Info->PixelFormat;
+        }
+    }
+
+    // 4. ExitBootServices() retry loop
+    UINTN mapSize = 0;
+    UINTN mapKey = 0;
+    UINTN descSize = 0;
+    UINT32 descVersion = 0;
+    EFI_MEMORY_DESCRIPTOR *memMap = NULL;
+
+    // Initial query to get required buffer size (+ extra headroom for subsequent allocations)
+    status = BS->GetMemoryMap(&mapSize, NULL, &mapKey, &descSize, &descVersion);
+    mapSize += 4 * descSize;
+    status = BS->AllocatePool(EfiLoaderData, mapSize, (VOID **)&memMap);
+    if (EFI_ERROR(status)) {
+        SystemTable->ConOut->OutputString(SystemTable->ConOut, L"ERROR: AllocatePool for MemoryMap failed\r\n");
+        while (1) __asm__ __volatile__("hlt");
+    }
+
+    UINTN heapPages = 32768; // Start with a 128 MiB kernel heap for disk caches and DOS tooling.
+    EFI_PHYSICAL_ADDRESS heapBase = 0;
+    while (heapPages >= 4096) {
+        status = BS->AllocatePages(AllocateAnyPages, EfiLoaderData, heapPages, &heapBase);
+        if (!EFI_ERROR(status)) break;
+        heapPages /= 2;
+    }
+    if (EFI_ERROR(status)) {
+        SystemTable->ConOut->OutputString(SystemTable->ConOut, L"ERROR: Failed to allocate kernel heap\r\n");
+        while (1) __asm__ __volatile__("hlt");
+    }
+
+    bootInfo.HeapBase = heapBase;
+    bootInfo.HeapSize = heapPages * 0x1000;
+
+    while (1) {
+        UINTN currentMapSize = mapSize;
+        status = BS->GetMemoryMap(&currentMapSize, memMap, &mapKey, &descSize, &descVersion);
+        if (status == EFI_BUFFER_TOO_SMALL) {
+            BS->FreePool(memMap);
+            mapSize = currentMapSize + 4 * descSize;
+            status = BS->AllocatePool(EfiLoaderData, mapSize, (VOID **)&memMap);
+            if (EFI_ERROR(status)) {
+                while (1) __asm__ __volatile__("hlt");
+            }
+            continue;
+        }
+        if (EFI_ERROR(status)) {
+            while (1) __asm__ __volatile__("hlt");
+        }
+
+        bootInfo.MemoryMap.Map               = memMap;
+        bootInfo.MemoryMap.MapSize           = currentMapSize;
+        bootInfo.MemoryMap.DescriptorSize    = descSize;
+        bootInfo.MemoryMap.DescriptorVersion = descVersion;
+
+        // No prints or allocations allowed between GetMemoryMap() and ExitBootServices()!
+        status = BS->ExitBootServices(ImageHandle, mapKey);
+        if (!EFI_ERROR(status)) {
+            break; // Boot Services are now terminated!
+        }
+    }
+
+    // 5. Disable interrupts until kernel sets up its own IDT, then jump to KernelMain(&bootInfo)
+    __asm__ __volatile__("cli");
+    KernelEntry(&bootInfo);
+
+    while (1) {
+        __asm__ __volatile__("hlt");
+    }
+    return EFI_SUCCESS;
+}
