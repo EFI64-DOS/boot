@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>KernelPath</key>
-    <string>/EFI/BOOT/KERNEL.EXE</string>
+    <string>/KERNEL.EXE</string>
     <key>Entries</key>
     <array>
         <dict>
@@ -19,6 +19,12 @@
                 <string>cd \WINDOWS</string>
                 <string>win.com</string>
             </array>
+        </dict>
+        <dict>
+            <key>Title</key>
+            <string>Install EFI64-DOS</string>
+            <key>Commands</key>
+            <array><string>install</string></array>
         </dict>
     </array>
 </dict>

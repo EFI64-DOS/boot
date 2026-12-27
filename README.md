@@ -1,6 +1,6 @@
 # EFI64-DOS UEFI loader
 
-Loads the native PE32+ kernel and passes the framebuffer and startup commands to it. Edit [blcfg.plist](blcfg.plist) to customize the boot menu and [AUTOEXEC.BAT](AUTOEXEC.BAT) for shell startup commands. Rebuild `bootdisk` or `bootiso` after changing either file.
+Reads the menu from the FAT ESP and loads the native PE32+ kernel (default `/KERNEL.EXE`) from an EFS partition on the same disk. On CD, the EFS region follows the FAT volume in the El Torito image. Only the EFI loader and menu configuration live on the ESP. The boot EFS supplies `C:\AUTOEXEC.BAT`, applications and the installer manifest. The loader uses the sibling [efs](https://github.com/EFI64-DOS/efs) checkout. It passes the framebuffer and startup commands to it. Edit [blcfg.plist](blcfg.plist) to customize the boot menu and [AUTOEXEC.BAT](AUTOEXEC.BAT) for shell startup commands. Rebuild `bootdisk` or `bootiso` after changing either file.
 
 ## Workspace build
 

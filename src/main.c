@@ -3,6 +3,7 @@
 #include "pe_loader.h"
 
 #include "blcfg.h"
+#include "efs_boot.h"
 
 static EFI_SYSTEM_TABLE *console;
 static BootInfo bootInfo;
@@ -55,7 +56,94 @@ static VOID *FindAcpiRsdp(EFI_SYSTEM_TABLE *SystemTable) {
     return rsdp10;
 }
 
-static EFI_STATUS ReadKernelFromEsp(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
+typedef struct {
+    EFI_BOOT_SERVICES *bs;
+    EFI_BLOCK_IO *io;
+    UINT64 start;
+    VOID *kernel;
+    UINT8 *buf;
+} BootDisk;
+
+static int readEfs(void *context, uint32_t block) {
+    BootDisk *d = context;
+    EFI_BLOCK_IO_MEDIA *m = d->io->Media;
+    UINT64 lba = d->start + (UINT64)block * (4096 / m->BlockSize);
+    if (lba > m->LastBlock || m->LastBlock-lba+1 < 4096/m->BlockSize) return 0;
+    return !EFI_ERROR(d->io->ReadBlocks(d->io, m->MediaId, lba, 4096, d->buf));
+}
+
+static int emitKernel(void *context, uint32_t pos, uint32_t bytes, uint32_t size) {
+    BootDisk *d = context;
+    if (!pos && EFI_ERROR(d->bs->AllocatePool(EfiLoaderData, size, &d->kernel))) return 0;
+    d->bs->CopyMem((UINT8 *)d->kernel + pos, d->buf, bytes);
+    return 1;
+}
+
+// Only consider partitions on the physical device that supplied the ESP.
+static int sibling(EFI_DEVICE_PATH_PROTOCOL *a, EFI_DEVICE_PATH_PROTOCOL *b) {
+    while (!IsDevicePathEnd(a) && !IsDevicePathEnd(b)) {
+        if (DevicePathType(a)==MEDIA_DEVICE_PATH && a->SubType==MEDIA_HARDDRIVE_DP)
+            return DevicePathType(b)==MEDIA_DEVICE_PATH && b->SubType==MEDIA_HARDDRIVE_DP;
+        UINTN n = DevicePathNodeLength(a);
+        if (n < sizeof(*a) || DevicePathNodeLength(b)!=n) return 0;
+        for (UINTN i=0; i<n; ++i) if (((UINT8 *)a)[i]!=((UINT8 *)b)[i]) return 0;
+        a=NextDevicePathNode(a);
+        b=NextDevicePathNode(b);
+    }
+    return 0;
+}
+
+static EFI_STATUS loadEfs(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, const char *path,
+                          VOID **buffer, UINTN *size) {
+    EFI_GUID blockGuid = EFI_BLOCK_IO_PROTOCOL_GUID, pathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
+    EFI_DEVICE_PATH_PROTOCOL *origin, *candidate;
+    EFI_HANDLE *handles;
+    UINTN count;
+    EFI_STATUS status = bs->HandleProtocol(device,&pathGuid,(VOID **)&origin);
+    if (EFI_ERROR(status)) return status;
+    status = bs->LocateHandleBuffer(ByProtocol,&blockGuid,NULL,&count,&handles);
+    if (EFI_ERROR(status)) return status;
+    static UINT8 block[4096] __attribute__((aligned(4096)));
+    BootDisk disk = {bs, NULL, 0, NULL, block};
+    EfsBoot reader;
+    reader.context = &disk;
+    reader.buf = block;
+    reader.read = readEfs;
+    reader.emit = emitKernel;
+    status = EFI_NOT_FOUND;
+    for (UINTN i=0; i<count; ++i) {
+        BOOLEAN cd = bootInfo.BootDrivePartitionLba == BOOT_FROM_CDROM;
+        if (cd ? handles[i]!=device : handles[i]==device) continue;
+        if (EFI_ERROR(bs->HandleProtocol(handles[i],&pathGuid,(VOID **)&candidate)) ||
+            (!cd && !sibling(origin,candidate)) ||
+            EFI_ERROR(bs->HandleProtocol(handles[i],&blockGuid,(VOID **)&disk.io))) continue;
+        EFI_BLOCK_IO_MEDIA *m = disk.io->Media;
+        if (!m->MediaPresent || !m->BlockSize || 4096%m->BlockSize || m->IoAlign>4096) continue;
+        UINT64 blocks = (m->LastBlock+1)/(4096/m->BlockSize);
+        if (cd) {
+            if (!readEfs(&disk,0)) continue;
+            UINT32 locator[3];
+            bs->CopyMem(locator,block+446,sizeof locator);
+            if (locator[0]!=EFS_MAGIC || locator[1]%8 || (UINT64)locator[1]/8+locator[2]>blocks) continue;
+            disk.start=(UINT64)locator[1]*512/m->BlockSize;
+            blocks=locator[2];
+        }
+        if (!blocks || blocks>UINT32_MAX) continue;
+        reader.blocks=(UINT32)blocks;
+        *size=bootEfsKernel(&reader,path,KERNEL_LIMIT);
+        if (*size) {
+            bootInfo.Startup.volumeId=reader.volume_id;
+            *buffer=disk.kernel;
+            status=EFI_SUCCESS;
+            break;
+        }
+        if (disk.kernel) { bs->FreePool(disk.kernel); disk.kernel=NULL; }
+    }
+    bs->FreePool(handles);
+    return status;
+}
+
+static EFI_STATUS ReadKernelFromEfs(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
                                     VOID **buffer, UINTN *size) {
     EFI_BOOT_SERVICES *bs = st->BootServices;
     EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
@@ -105,24 +193,10 @@ static EFI_STATUS ReadKernelFromEsp(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
         name[i] = path[i] == '/' ? '\\' : path[i];
         if (!path[i]) break;
     }
-    st->ConOut->OutputString(st->ConOut, L"Loading ");
+    st->ConOut->OutputString(st->ConOut, L"Loading from EFS ");
     st->ConOut->OutputString(st->ConOut, name);
     st->ConOut->OutputString(st->ConOut, L"\r\n");
-    status = root->Open(root, &file, name, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(status)) goto done;
-    UINT64 length;
-    status = file->SetPosition(file, ~0ULL);
-    if (!EFI_ERROR(status)) status = file->GetPosition(file, &length);
-    if (!EFI_ERROR(status)) status = file->SetPosition(file, 0);
-    if (!EFI_ERROR(status) && (!length || length > KERNEL_LIMIT)) status = EFI_LOAD_ERROR;
-    if (!EFI_ERROR(status)) status = bs->AllocatePool(EfiLoaderData, length, buffer);
-    if (!EFI_ERROR(status)) {
-        *size = length;
-        status = file->Read(file, size, *buffer);
-        if (!EFI_ERROR(status) && *size != length) status = EFI_LOAD_ERROR;
-        if (EFI_ERROR(status)) bs->FreePool(*buffer);
-    }
-    file->Close(file);
+    status = loadEfs(bs, loaded->DeviceHandle, path, buffer, size);
 done:
     root->Close(root);
     return status;
@@ -177,10 +251,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     SystemTable->ConOut->ClearScreen(SystemTable->ConOut);
     SystemTable->ConOut->OutputString(SystemTable->ConOut, L"EFI64-DOS Bootloader\r\n");
 
-    // 1. Read KERNEL.EXE from ESP
+    // 1. Read boot configuration from FAT and KERNEL.EXE from EFS
     VOID *kernelFileBuf = NULL;
     UINTN kernelFileSize = 0;
-    status = ReadKernelFromEsp(ImageHandle, SystemTable, &kernelFileBuf, &kernelFileSize);
+    status = ReadKernelFromEfs(ImageHandle, SystemTable, &kernelFileBuf, &kernelFileSize);
     if (EFI_ERROR(status)) {
         SystemTable->ConOut->OutputString(SystemTable->ConOut, L"ERROR: Failed to read boot configuration or kernel\r\n");
         while (1) __asm__ __volatile__("hlt");
