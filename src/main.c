@@ -113,18 +113,24 @@ static EFI_STATUS loadEfs(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, const char *
     status = EFI_NOT_FOUND;
     for (UINTN i=0; i<count; ++i) {
         BOOLEAN cd = bootInfo.BootDrivePartitionLba == BOOT_FROM_CDROM;
-        if (cd ? handles[i]!=device : handles[i]==device) continue;
+        if (cd && handles[i]!=device) continue;
         if (EFI_ERROR(bs->HandleProtocol(handles[i],&pathGuid,(VOID **)&candidate)) ||
-            (!cd && !sibling(origin,candidate)) ||
+            (handles[i]!=device && !sibling(origin,candidate)) ||
             EFI_ERROR(bs->HandleProtocol(handles[i],&blockGuid,(VOID **)&disk.io))) continue;
         EFI_BLOCK_IO_MEDIA *m = disk.io->Media;
         if (!m->MediaPresent || !m->BlockSize || 4096%m->BlockSize || m->IoAlign>4096) continue;
         UINT64 blocks = (m->LastBlock+1)/(4096/m->BlockSize);
-        if (cd) {
+        disk.start=0;
+        if (handles[i]==device) {
             if (!readEfs(&disk,0)) continue;
             UINT32 locator[3];
             bs->CopyMem(locator,block+446,sizeof locator);
             if (locator[0]!=EFS_MAGIC || locator[1]%8 || (UINT64)locator[1]/8+locator[2]>blocks) continue;
+            // Some virtual CD drivers expose the FAT as a hard-drive path.
+            UINT32 hidden;
+            bs->CopyMem(&hidden,block+28,4);
+            if (!cd && hidden) continue;
+            bootInfo.BootDrivePartitionLba=BOOT_FROM_CDROM;
             disk.start=(UINT64)locator[1]*512/m->BlockSize;
             blocks=locator[2];
         }
@@ -132,6 +138,32 @@ static EFI_STATUS loadEfs(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, const char *
         reader.blocks=(UINT32)blocks;
         *size=bootEfsKernel(&reader,path,KERNEL_LIMIT);
         if (*size) {
+            if (handles[i]==device) {
+                UINT64 bytes=disk.start*m->BlockSize+blocks*4096;
+                EFI_PHYSICAL_ADDRESS addr=0xffffffff;
+                if (bytes>32*1024*1024 ||
+                    EFI_ERROR(bs->AllocatePages(AllocateMaxAddress,EfiLoaderData,bytes/4096,&addr))) {
+                    bs->FreePool(disk.kernel);
+                    status=EFI_OUT_OF_RESOURCES;
+                    break;
+                }
+                UINTN pos=0;
+                while (pos<bytes) {
+                    UINTN n=bytes-pos>65536 ? 65536 : bytes-pos;
+                    if (EFI_ERROR(disk.io->ReadBlocks(disk.io,m->MediaId,pos/m->BlockSize,n,
+                                                       (VOID *)(addr+pos)))) break;
+                    pos+=n;
+                }
+                if (pos!=bytes) {
+                    bs->FreePages(addr,bytes/4096);
+                    bs->FreePool(disk.kernel);
+                    status=EFI_DEVICE_ERROR;
+                    break;
+                }
+                bootInfo.Startup.mediaLow=(UINT32)addr;
+                bootInfo.Startup.mediaHigh=(UINT32)(addr>>32);
+                bootInfo.Startup.mediaSectors=bytes/512;
+            }
             bootInfo.Startup.volumeId=reader.volume_id;
             *buffer=disk.kernel;
             status=EFI_SUCCESS;
