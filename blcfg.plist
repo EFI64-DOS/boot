@@ -12,16 +12,6 @@
         </dict>
         <dict>
             <key>Title</key>
-            <string>Windows 95 (80486SX)</string>
-            <key>Commands</key>
-            <array>
-                <string>cpu 486</string>
-                <string>cd \WINDOWS</string>
-                <string>win.com</string>
-            </array>
-        </dict>
-        <dict>
-            <key>Title</key>
             <string>Install EFI64-DOS</string>
             <key>Commands</key>
             <array><string>install</string></array>

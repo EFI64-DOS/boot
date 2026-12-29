@@ -175,6 +175,67 @@ static EFI_STATUS loadEfs(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, const char *
     return status;
 }
 
+// The firmware can start either the vendor path or the new ESP fallback.
+// Resolve the saved loader by GPT partition GUID on the same physical disk.
+static EFI_DEVICE_PATH_PROTOCOL *grubPartition(EFI_BOOT_SERVICES *bs,
+        EFI_DEVICE_PATH_PROTOCOL *origin, const char *id) {
+    EFI_GUID fs=EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, path=EFI_DEVICE_PATH_PROTOCOL_GUID;
+    EFI_HANDLE *handles;
+    UINTN count;
+    if (EFI_ERROR(bs->LocateHandleBuffer(ByProtocol,&fs,NULL,&count,&handles))) return NULL;
+    EFI_DEVICE_PATH_PROTOCOL *found=NULL;
+    for (UINTN i=0;i<count;i++) {
+        EFI_DEVICE_PATH_PROTOCOL *candidate;
+        if (EFI_ERROR(bs->HandleProtocol(handles[i],&path,(VOID **)&candidate)) ||
+            !sibling(origin,candidate)) continue;
+        EFI_DEVICE_PATH_PROTOCOL *node=candidate;
+        while (DevicePathType(node)!=MEDIA_DEVICE_PATH) node=NextDevicePathNode(node);
+        HARDDRIVE_DEVICE_PATH *hd=(VOID *)node;
+        if (node->SubType!=MEDIA_HARDDRIVE_DP || DevicePathNodeLength(node)<42 ||
+            hd->SignatureType!=SIGNATURE_TYPE_GUID) continue;
+        const char *hex="0123456789ABCDEF";
+        unsigned j=0;
+        while (j<16 && id[2*j]==hex[hd->Signature[j]>>4] &&
+               id[2*j+1]==hex[hd->Signature[j]&15]) ++j;
+        if (j==16 && !id[32]) { found=candidate; break; }
+    }
+    bs->FreePool(handles);
+    return found;
+}
+
+static EFI_STATUS chainGrub(EFI_BOOT_SERVICES *bs, EFI_HANDLE image, EFI_HANDLE device,
+                            const char *path, const char *id) {
+    EFI_GUID protocol=EFI_DEVICE_PATH_PROTOCOL_GUID;
+    EFI_DEVICE_PATH_PROTOCOL *origin;
+    if (*path!='/' || EFI_ERROR(bs->HandleProtocol(device,&protocol,(VOID **)&origin)))
+        return EFI_INVALID_PARAMETER;
+    origin=grubPartition(bs,origin,id);
+    if (!origin) return EFI_NOT_FOUND;
+    UINT8 full[2048];
+    UINTN prefix=0;
+    while (!IsDevicePathEnd(origin)) {
+        UINTN bytes=DevicePathNodeLength(origin);
+        if (bytes<4 || prefix+bytes>sizeof full-8-2*BOOT_LINE_SIZE) return EFI_INVALID_PARAMETER;
+        bs->CopyMem(full+prefix,origin,bytes);
+        prefix+=bytes;
+        origin=NextDevicePathNode(origin);
+    }
+    FILEPATH_DEVICE_PATH *file=(VOID *)(full+prefix);
+    file->Header.Type=MEDIA_DEVICE_PATH;
+    file->Header.SubType=MEDIA_FILEPATH_DP;
+    UINTN n=0;
+    do {
+        file->PathName[n]=path[n]=='/' ? '\\' : path[n];
+    } while (path[n++]);
+    SetDevicePathNodeLength(&file->Header,4+2*n);
+    EFI_DEVICE_PATH_PROTOCOL *end=(VOID *)(full+prefix+4+2*n);
+    SetDevicePathEndNode(end);
+    EFI_HANDLE child;
+    EFI_STATUS status=bs->LoadImage(FALSE,image,(VOID *)full,NULL,0,&child);
+    if (EFI_ERROR(status)) return status;
+    return bs->StartImage(child,NULL,NULL);
+}
+
 static EFI_STATUS ReadKernelFromEfs(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
                                     VOID **buffer, UINTN *size) {
     EFI_BOOT_SERVICES *bs = st->BootServices;
@@ -205,7 +266,9 @@ static EFI_STATUS ReadKernelFromEfs(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
     static BootMenu menu;
     const char *path = DEFAULT_KERNEL;
     CHAR16 name[PATH_CAP];
-    status = root->Open(root, &file, L"\\blcfg.plist", EFI_FILE_MODE_READ, 0);
+    status = root->Open(root, &file, L"\\E64BOOT.CFG", EFI_FILE_MODE_READ, 0);
+    if (status==EFI_NOT_FOUND)
+        status = root->Open(root, &file, L"\\blcfg.plist", EFI_FILE_MODE_READ, 0);
     if (!EFI_ERROR(status)) {
         UINTN bytes = sizeof config;
         status = file->Read(file, &bytes, config);
@@ -219,7 +282,14 @@ static EFI_STATUS ReadKernelFromEfs(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
         }
         console = st;
         bs->SetWatchdogTimer(0, 0, 0, NULL);
-        path = selectKernel(&menu, &bootInfo.Startup);
+        for (;;) {
+            path = selectKernel(&menu, &bootInfo.Startup);
+            const char *cmd=bootInfo.Startup.line[0];
+            if (bootInfo.Startup.count!=3 || !consume(&cmd,"chain-grub") || *cmd) break;
+            chainGrub(bs,image,loaded->DeviceHandle,bootInfo.Startup.line[1],bootInfo.Startup.line[2]);
+            menuPrint("Linux loader returned or failed. Press a key.");
+            menuKey();
+        }
     } else if (status != EFI_NOT_FOUND) goto done;
     for (unsigned i = 0; ; ++i) {
         name[i] = path[i] == '/' ? '\\' : path[i];
