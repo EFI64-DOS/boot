@@ -1,5 +1,6 @@
 #include <efi/efi.h>
 #include "bootinfo.h"
+#include "ohci_keyboard.h"
 #include "pe_loader.h"
 
 #include "blcfg.h"
@@ -7,6 +8,26 @@
 
 static EFI_SYSTEM_TABLE *console;
 static BootInfo bootInfo;
+static BOOLEAN menuOhci;
+static EFI_EVENT menuTick;
+
+static void openMenuInput(EFI_BOOT_SERVICES *bs, EFI_HANDLE image) {
+    menuOhci = OhciKeyboardOpen(bs,image);
+    if (!menuOhci) return;
+    EFI_EVENT tick;
+    if (!EFI_ERROR(bs->CreateEvent(EVT_TIMER,0,NULL,NULL,&tick))) {
+        // Wait for either firmware input or a 10 ms HID poll.
+        if (EFI_ERROR(bs->SetTimer(tick,TimerPeriodic,100000))) bs->CloseEvent(tick);
+        else menuTick = tick;
+    }
+}
+
+static void closeMenuInput(EFI_BOOT_SERVICES *bs) {
+    if (menuTick) bs->CloseEvent(menuTick);
+    menuTick = NULL;
+    OhciKeyboardClose();
+    menuOhci = FALSE;
+}
 
 static void menuClear(void) {
     console->ConOut->ClearScreen(console->ConOut);
@@ -24,9 +45,17 @@ static int menuKey(void) {
     EFI_INPUT_KEY key;
     UINTN index;
     EFI_SIMPLE_TEXT_IN_PROTOCOL *in = console->ConIn;
+    EFI_EVENT events[2];
+    UINTN count = 0;
+    if (in && in->WaitForKey) events[count++] = in->WaitForKey;
+    if (menuTick) events[count++] = menuTick;
     for (;;) {
-        console->BootServices->WaitForEvent(1, &in->WaitForKey, &index);
-        if (EFI_ERROR(in->ReadKeyStroke(in, &key))) continue;
+        if ((!in || EFI_ERROR(in->ReadKeyStroke(in, &key))) && !OhciKeyboardRead(&key)) {
+            if (!count || (menuOhci && !menuTick) ||
+                EFI_ERROR(console->BootServices->WaitForEvent(count,events,&index)))
+                console->BootServices->Stall(10000);
+            continue;
+        }
         if (key.ScanCode == SCAN_UP) return MENU_UP;
         if (key.ScanCode == SCAN_DOWN) return MENU_DOWN;
         if (key.UnicodeChar <= 127) return key.UnicodeChar;
@@ -282,11 +311,14 @@ static EFI_STATUS ReadKernelFromEfs(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
         }
         console = st;
         bs->SetWatchdogTimer(0, 0, 0, NULL);
+        if (menu.count) openMenuInput(bs,image);
         for (;;) {
             path = selectKernel(&menu, &bootInfo.Startup);
+            closeMenuInput(bs);
             const char *cmd=bootInfo.Startup.line[0];
             if (bootInfo.Startup.count!=3 || !consume(&cmd,"chain-grub") || *cmd) break;
             chainGrub(bs,image,loaded->DeviceHandle,bootInfo.Startup.line[1],bootInfo.Startup.line[2]);
+            openMenuInput(bs,image);
             menuPrint("Linux loader returned or failed. Press a key.");
             menuKey();
         }

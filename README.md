@@ -15,3 +15,26 @@ cmake --build cmake-build-debug --target BOOTX64.EFI -j4
 ## License
 
 Original EFI64-DOS contributions use [GPL-2.0-only OR GPL-3.0-or-later](LICENSE).
+
+## OHCI keyboard input
+
+The UEFI menu accepts firmware console input and can also poll a USB
+boot-protocol keyboard on an unclaimed OHCI controller. Attach the keyboard
+directly to a root port before the menu opens. The fallback handles one
+keyboard, arrow keys, Enter and numeric selection. It leaves firmware-owned
+controllers alone and releases its DMA buffer before kernel boot or GRUB
+chainloading. Hub enumeration and hot-plug are handled by the kernel after
+handoff.
+
+From the workspace, build the ISO and run the QEMU regression with a matching
+OVMF code image and variable-store template. The test disables PS/2, uses
+disposable storage and checks navigation and keyboard detection after boot.
+
+```sh
+cmake --build cmake-build-debug --target installer-iso -j4
+python3 boot/tests/ohci_menu.py cmake-build-debug/EFI64DOS-Installer.iso \
+  /opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+  /opt/homebrew/share/qemu/edk2-i386-vars.fd
+```
+
+Append `--shortcut` to launch Setup with the number key instead of Enter.
