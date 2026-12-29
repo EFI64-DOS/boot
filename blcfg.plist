@@ -26,6 +26,12 @@
             <key>Commands</key>
             <array><string>install</string></array>
         </dict>
+        <dict>
+            <key>Title</key>
+            <string>Graphical Setup (experimental)</string>
+            <key>Commands</key>
+            <array><string>install-gui</string></array>
+        </dict>
     </array>
 </dict>
 </plist>
