@@ -38,3 +38,11 @@ python3 boot/tests/ohci_menu.py cmake-build-debug/EFI64DOS-Installer.iso \
 ```
 
 Append `--shortcut` to launch Setup with the number key instead of Enter.
+
+## Display preferences
+
+The loader reads `resolution=WIDTHxHEIGHT` from `/etc/preferences.conf` on
+the same EFS volume as the kernel. The file is limited to 256 bytes.
+UEFI selects the requested linear 32-bit GOP mode. Its fallback is the largest supported mode up to 1280×800.
+Missing or malformed settings select the default. Use GUI Preferences
+to choose a mode for the next boot.

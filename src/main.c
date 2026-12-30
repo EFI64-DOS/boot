@@ -5,6 +5,8 @@
 
 #include "blcfg.h"
 #include "efs_boot.h"
+#include "desktop_preferences.h"
+static UINT32 preferredMode;
 
 static EFI_SYSTEM_TABLE *console;
 static BootInfo bootInfo;
@@ -194,6 +196,8 @@ static EFI_STATUS loadEfs(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, const char *
                 bootInfo.Startup.mediaSectors=bytes/512;
             }
             bootInfo.Startup.volumeId=reader.volume_id;
+            unsigned len=bootEfsConfig(&reader,PREF_PATH,PREF_LIMIT);
+            preferredMode=prefResolution((const char *)reader.buf,len);
             *buffer=disk.kernel;
             status=EFI_SUCCESS;
             break;
@@ -344,6 +348,7 @@ static void SetPreferredGopResolution(
 ) {
     if (!gop || !gop->Mode) return;
 
+    UINT32 requested=gop->Mode->MaxMode;
     UINT32 bestMode   = gop->Mode->Mode;
     UINT64 bestPixels = 0;
 
@@ -359,6 +364,8 @@ static void SetPreferredGopResolution(
             (info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) ||
             (info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor);
 
+        if (is32BitLinear && preferredMode && info->HorizontalResolution==(preferredMode&65535)
+            && info->VerticalResolution==(preferredMode>>16)) requested=mode;
         if (is32BitLinear &&
             info->HorizontalResolution <= maxWidth &&
             info->VerticalResolution <= maxHeight) {
@@ -367,11 +374,13 @@ static void SetPreferredGopResolution(
                 bestPixels = pixels;
                 bestMode   = mode;
             }
-            }
+        }
 
         BS->FreePool(info);
     }
 
+    if (requested<gop->Mode->MaxMode && (requested==gop->Mode->Mode ||
+        !EFI_ERROR(gop->SetMode(gop,requested)))) return;
     if (bestMode != gop->Mode->Mode) {
         gop->SetMode(gop, bestMode);
     }
@@ -446,7 +455,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         while (1) __asm__ __volatile__("hlt");
     }
 
-    UINTN heapPages = 32768; // Start with a 128 MiB kernel heap for disk caches and DOS tooling.
+    // The frame allocator shares this pool with the kernel. Negotiate
+    // a contiguous extent with firmware and fall back on smaller machines.
+    UINTN heapPages = 524288;
     EFI_PHYSICAL_ADDRESS heapBase = 0;
     while (heapPages >= 4096) {
         status = BS->AllocatePages(AllocateAnyPages, EfiLoaderData, heapPages, &heapBase);
