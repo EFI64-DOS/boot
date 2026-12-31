@@ -1,0 +1,2 @@
+config QUIET
+    bool "Quiet boot (keep kernel messages in dmesg)"
